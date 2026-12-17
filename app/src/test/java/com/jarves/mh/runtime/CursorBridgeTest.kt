@@ -241,7 +241,8 @@ class CursorBridgeTest {
         assertFalse(ProviderKind.OPENCODE_ZEN in providersForAgent(AgentKind.CLAUDE_CODE))
         assertFalse(ProviderKind.CLAUDE in DEEPSEEK_HARNESS_PROVIDERS)
         assertTrue(ProviderKind.DEEPSEEK in DEEPSEEK_HARNESS_PROVIDERS)
-        assertEquals(6, DEEPSEEK_HARNESS_PROVIDERS.size)
+        assertTrue(ProviderKind.OPENCODE_GO in DEEPSEEK_HARNESS_PROVIDERS)
+        assertEquals(7, DEEPSEEK_HARNESS_PROVIDERS.size)
         assertTrue(providersForAgent(AgentKind.ANTIGRAVITY).isEmpty())
     }
 

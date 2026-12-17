@@ -1124,6 +1124,7 @@ class CursorRuntimeBridge(
         prompt: String,
         conversationHistory: List<ChatMessage>,
         provider: ProviderProfile,
+        selectedSkill: String?,
     ): String = withContext(Dispatchers.IO + NonCancellable) {
         val sessionId = UUID.randomUUID().toString()
         activeSessionId = sessionId
@@ -1146,6 +1147,7 @@ class CursorRuntimeBridge(
             return@withContext sessionId
         }
         var promptFile: File? = null
+        var skillSession: AgentSkillSession? = null
         runCatching {
             RuntimeTaskController.stopAction = {
                 userStopRequested = true
@@ -1158,9 +1160,19 @@ class CursorRuntimeBridge(
             checkpoints.createCheckpoint(projectId, workspace)
             val before = checkpoints.snapshot(workspace)
             val savedSession = conversationId(projectId)?.takeIf(String::isNotBlank)
+            skillSession = AgentSkillSession.prepare(
+                context,
+                installed,
+                com.jarves.mh.model.AgentKind.CURSOR_CLI,
+                projectId,
+                workspace,
+                "/workspace/$projectSlug",
+                selectedSkill,
+            )
+            val requested = skillSession?.prompt(prompt, selectedSkill) ?: prompt
             val fullPrompt = cursorWorkspacePrompt(
                 projectSlug,
-                prompt,
+                requested,
                 if (savedSession == null) conversationHistory else emptyList(),
             )
             val promptArgument = if (fullPrompt.length > PROMPT_ARGV_LIMIT) {
@@ -1182,6 +1194,7 @@ class CursorRuntimeBridge(
                 guestWorkspacePath = "/workspace/$projectSlug",
                 emulateHardLinks = false,
                 pseudoTerminal = false,
+                extraBinds = skillSession?.binds.orEmpty(),
             )
             activeProcess = process
             runCatching { process.outputStream.close() }
@@ -1299,6 +1312,7 @@ class CursorRuntimeBridge(
             else finishForegroundRuntime(false, projectSlug, message)
         }
         runCatching { promptFile?.delete() }
+        runCatching { skillSession?.close() }
         releaseCursorSession()
         sessionId
     }

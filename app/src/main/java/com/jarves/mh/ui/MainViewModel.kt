@@ -61,6 +61,9 @@ import com.jarves.mh.runtime.AntigravityRuntimeBridge
 import com.jarves.mh.runtime.CURSOR_VAULT_ID
 import com.jarves.mh.runtime.CursorRuntimeBridge
 import com.jarves.mh.runtime.NativeSpawnProcess
+import com.jarves.mh.runtime.WorkspaceGit
+import com.jarves.mh.runtime.WorkspaceGitDiff
+import com.jarves.mh.runtime.WorkspaceGitStatus
 import com.jarves.mh.runtime.RuntimeInstallProgress
 import com.jarves.mh.runtime.RuntimeInstaller
 import com.jarves.mh.runtime.RuntimeSetupController
@@ -120,6 +123,8 @@ import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -127,6 +132,12 @@ import org.json.JSONArray
 import org.json.JSONObject
 
 enum class StartupStage { CHECKING, SETUP_REQUIRED, INSTALLING, MODEL_SETUP, INITIALIZING, READY, ERROR }
+
+private val ANTIGRAVITY_IDLE_AUTH_STATES = setOf(
+    AntigravityAuthStatus.SIGNED_IN,
+    AntigravityAuthStatus.SIGNED_OUT,
+    AntigravityAuthStatus.ERROR,
+)
 
 enum class ApiPingStatus { IDLE, PINGING, OK, FAILED }
 enum class AppUpdateStatus { AVAILABLE, PERMISSION_REQUIRED, DOWNLOADING, INSTALLING, ERROR }
@@ -231,12 +242,12 @@ internal fun sanitizeTerminalOutput(text: String): String = text
     .replace(ANSI_TERMINAL_SEQUENCE, "")
     .filter { it == '\n' || it == '\r' || it == '\t' || it.code >= 0x20 }
 
-private val ANTIGRAVITY_MODEL_EFFORT = Regex("^(.*)-(low|medium|high)$")
+private val ANTIGRAVITY_MODEL_EFFORT = Regex("^(.*)-(low|medium|high|xhigh)$")
 
 private fun antigravityEffortFromModel(model: String): String? =
     ANTIGRAVITY_MODEL_EFFORT.matchEntire(model)?.groupValues?.get(2)
 
-private fun antigravityModelWithEffort(model: String, effort: String): String? {
+internal fun antigravityModelWithEffort(model: String, effort: String): String? {
     val match = ANTIGRAVITY_MODEL_EFFORT.matchEntire(model) ?: return null
     return "${match.groupValues[1]}-$effort"
 }
@@ -258,6 +269,7 @@ private data class RuntimeRetryRequest(
     val prompt: String,
     val history: List<ChatMessage>,
     val provider: ProviderProfile,
+    val selectedSkill: String?,
 )
 
 data class QueuedFollowUp(
@@ -265,6 +277,7 @@ data class QueuedFollowUp(
     val projectId: String,
     val prompt: String,
     val attachments: List<ChatAttachment>,
+    val selectedSkill: String? = null,
 )
 
 private data class TranscriptWrite(
@@ -318,7 +331,11 @@ data class AppUiState(
     val projectChats: List<ProjectChat> = emptyList(),
     val activeChatId: String? = null,
     val workspaceFiles: List<WorkspaceEntry> = emptyList(),
+    val workspaceGitStatus: Map<String, WorkspaceGitStatus> = emptyMap(),
+    val workspaceGitDiff: WorkspaceGitDiff? = null,
     val androidProjectDetected: Boolean = false,
+    /** The open project's workspace is a Git repository (has a .git folder). */
+    val activeProjectIsGitRepo: Boolean = false,
     val filesLoading: Boolean = false,
     val diagnostics: DeveloperDiagnostics = DeveloperDiagnostics(),
     val openedFile: OpenedFileState? = null,
@@ -334,6 +351,7 @@ data class AppUiState(
     val liveProcess: List<ActivityItem> = emptyList(),
     val liveThinking: Boolean = false,
     val activeThinkingBlockId: Long? = null,
+    val lastFinishedThinkingBlockId: Long? = null,
     val taskStartedAtMillis: Long? = null,
     val taskFinishedAtMillis: Long? = null,
     val workSegmentStartedAtMillis: Long? = null,
@@ -430,6 +448,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val claudeRuntime = ClaudeRuntimeBridge(application) { profile -> vault.get(profile.kind.name) }
     private val dshRuntime = DshRuntimeBridge(application) { profile -> vault.get(profile.kind.name) }
     private val installer = RuntimeInstaller(application)
+    private val workspaceGit = WorkspaceGit(installer, application.cacheDir)
+    private var workspaceGitRefresh = 0L
     private val antigravityRuntime = AntigravityRuntimeBridge(
         application,
         model = { _state.value.antigravityModel },
@@ -492,11 +512,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         .takeIf(String::isNotBlank)
         ?.let(AgentKind::fromStored)
         ?: initialAgentKind
+    private var antigravityModelRefresh: kotlinx.coroutines.Job? = null
+    private var attemptedAntigravityUpgrade = false
     private val antigravityAuthController = AntigravityAuthController(
         application,
         preferences.antigravitySignedIn,
         preferences.antigravityAccountEmail,
     ) { signedIn, email ->
+        if (!signedIn || preferences.antigravityAccountEmail != email.orEmpty()) {
+            preferences.clearAntigravityModelCache()
+        }
         preferences.antigravitySignedIn = signedIn
         preferences.antigravityAccountEmail = email.orEmpty()
         if (!signedIn) preferences.clearAgentConversations(AgentKind.ANTIGRAVITY)
@@ -518,6 +543,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 accountEmail = preferences.antigravityAccountEmail.takeIf(String::isNotBlank),
             ),
             antigravityModel = preferences.antigravityModel,
+            antigravityModels = preferences.antigravityModels,
             antigravityEffort = preferences.antigravityEffort,
             cursorModel = preferences.cursorModel,
             cursorHasKey = cursorKeySaved(),
@@ -619,7 +645,25 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch { cursorRuntime.events.collect(::onRuntimeEvent) }
         viewModelScope.launch {
             antigravityAuthController.state.collect { auth ->
-                _state.update { it.copy(antigravityAuth = auth) }
+                val previous = _state.value.antigravityAuth
+                val signedIn = auth.status == AntigravityAuthStatus.SIGNED_IN
+                val accountChanged = previous.accountEmail != auth.accountEmail
+                if (!signedIn || accountChanged) antigravityModelRefresh?.cancel()
+                _state.update { current ->
+                    val updated = current.copy(antigravityAuth = auth)
+                    if (signedIn && !accountChanged && previous.status == AntigravityAuthStatus.SIGNED_IN) {
+                        updated
+                    } else {
+                        updated.copy(
+                            antigravityModelsLoading = false,
+                            antigravityModels = if (signedIn) preferences.antigravityModels else emptyList(),
+                            antigravityModel = if (signedIn) preferences.antigravityModel else "",
+                        )
+                    }
+                }
+                if (signedIn && (accountChanged || previous.status != AntigravityAuthStatus.SIGNED_IN)) {
+                    refreshAntigravityModels(quiet = true)
+                }
                 auth.authorizationUrl?.takeIf { it != lastOpenedAntigravityAuthUrl }?.let { url ->
                     lastOpenedAntigravityAuthUrl = url
                     runCatching {
@@ -632,8 +676,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 }
             }
         }
-        if (antigravityAuthController.hasOfficialCredential() &&
-            (!preferences.antigravitySignedIn || preferences.antigravityAccountEmail.isBlank())
+        if (!preferences.antigravitySignedIn && antigravityAuthController.hasOfficialCredential() &&
+            installer.requiredAntigravityUpdate() == null
         ) {
             viewModelScope.launch { antigravityAuthController.beginLogin() }
         }
@@ -662,30 +706,65 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             _state.update { it.copy(provider = testProvider) }
         }
 
-        val loadedProjects = preferences.loadProjects()
-        val cleanedProjects = loadedProjects.filter { project ->
-            if (project.kind == ProjectKind.QUICK_PROJECT) {
-                val chats = preferences.loadProjectChats(project.id)
-                val userMessages = chats.sumOf { preferences.loadMessages(project.id, it.id).count { m -> m.fromUser } }
-                val workspaceDir = File(application.filesDir, "workspaces/${project.id}")
-                val userFiles = if (workspaceDir.isDirectory) {
-                    workspaceDir.walkTopDown().filter { file ->
-                        file.isFile && !file.name.startsWith(".claude") && file.name != ".pocket-dev-stacks.json"
-                    }.count()
-                } else 0
-                val keep = userMessages > 0 || userFiles > 0
-                if (!keep) {
-                    workspaceDir.deleteRecursively()
-                    terminalHistoryFile(project.id).delete()
-                    preferences.deleteProjectChats(project.id)
+        // Remove empty quick projects in the background. Reading every transcript and walking
+        // every workspace on the main thread froze startup on a white screen for large projects (#85).
+        viewModelScope.launch(Dispatchers.IO) {
+            val removedIds = runCatching {
+                preferences.loadProjects().filter { project ->
+                    project.kind == ProjectKind.QUICK_PROJECT && isEmptyQuickProject(project.id)
+                }.map { it.id }.toSet()
+            }.getOrDefault(emptySet())
+            if (removedIds.isEmpty()) return@launch
+            withContext(Dispatchers.Main) {
+                val openIds = setOfNotNull(_state.value.activeProject?.id)
+                val toRemove = removedIds - openIds
+                if (toRemove.isEmpty()) return@withContext
+                _state.update { current -> current.copy(projects = current.projects.filterNot { it.id in toRemove }) }
+                preferences.saveProjects(_state.value.projects)
+                withContext(Dispatchers.IO) {
+                    toRemove.forEach { id ->
+                        File(application.filesDir, "workspaces/$id").deleteRecursively()
+                        terminalHistoryFile(id).delete()
+                        preferences.deleteProjectChats(id)
+                    }
                 }
-                keep
-            } else true
+            }
         }
-        if (cleanedProjects.size != loadedProjects.size) {
-            preferences.saveProjects(cleanedProjects)
-            _state.update { it.copy(projects = cleanedProjects) }
+    }
+
+    init {
+        viewModelScope.launch {
+            _state.map { current ->
+                current.startupStage == StartupStage.READY &&
+                    current.agentKind == AgentKind.ANTIGRAVITY &&
+                    current.agentInstalling == null && current.agentUpdating == null &&
+                    !current.agentUpdatesChecking && !current.isRunning &&
+                    current.apiPingStatus != ApiPingStatus.PINGING &&
+                    current.antigravityAuth.status in ANTIGRAVITY_IDLE_AUTH_STATES
+            }.distinctUntilChanged().collect { eligible ->
+                if (eligible && !attemptedAntigravityUpgrade) {
+                    attemptedAntigravityUpgrade = true
+                    installer.requiredAntigravityUpdate()?.let { update ->
+                        _state.update { it.copy(agentUpdates = it.agentUpdates + (AgentKind.ANTIGRAVITY to update)) }
+                        updateAgent(AgentKind.ANTIGRAVITY)
+                    }
+                }
+            }
         }
+        viewModelScope.launch {
+            delay(3_000)
+            refreshAntigravityModelsIfStale()
+        }
+    }
+
+    /** Cheap check: stops at the first chat transcript or user file instead of scanning everything. */
+    private fun isEmptyQuickProject(projectId: String): Boolean {
+        if (preferences.hasChatContent(projectId)) return false
+        val workspaceDir = File(getApplication<Application>().filesDir, "workspaces/$projectId")
+        if (!workspaceDir.isDirectory) return true
+        return workspaceDir.walkTopDown().none { file ->
+                file.isFile && !file.name.startsWith(".claude") && file.name != ".pocket-dev-stacks.json"
+            }
     }
 
     val state: StateFlow<AppUiState> = _state.asStateFlow()
@@ -822,6 +901,34 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _state.update { it.copy(projectTerminalCwd = projectGuestRoot(project)) }
     }
 
+    /**
+     * Stages everything, commits with [message] and pushes the current branch (#57, #79).
+     * Runs in the project terminal so the user sees git's own output. Uses the GitHub account
+     * connected in Settings (through gh's credential helper) when there is one.
+     */
+    fun commitAndPushProject(message: String) {
+        val project = _state.value.activeProject ?: return
+        if (_state.value.projectTerminalRunning || _state.value.androidBuildRunning || _state.value.isRunning) return
+        val commitMessage = message.trim().ifBlank { str(R.string.git_default_commit_message) }
+        val scriptPath = "/tmp/mobile-harness-git-push.sh"
+        val written = runCatching {
+            val hostScript = File(installer.installedRuntime().rootfs, scriptPath.removePrefix("/"))
+            hostScript.parentFile?.mkdirs()
+            hostScript.writeText(gitCommitAndPushScript(commitMessage, RuntimeInstaller.GITHUB_CLI_GUEST_PATH))
+        }.isSuccess
+        if (!written) {
+            _state.update { it.copy(toastMessage = str(R.string.vm_linux_not_ready)) }
+            return
+        }
+        _state.update { it.copy(projectTerminalCwd = projectGuestRoot(project), toastMessage = str(R.string.git_push_started)) }
+        // Git moves received objects out of quarantine, so they must be real hard links.
+        runProjectTerminalCommand("bash $scriptPath", emulateHardLinks = false) { exitCode ->
+            _state.update {
+                it.copy(toastMessage = if (exitCode == 0) str(R.string.git_push_done) else str(R.string.git_push_failed))
+            }
+        }
+    }
+
     fun confirmProjectTerminalCommand() {
         val command = _state.value.pendingTerminalCommand ?: return
         _state.update { it.copy(pendingTerminalCommand = null) }
@@ -832,7 +939,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _state.update { it.copy(pendingTerminalCommand = null) }
     }
 
-    private fun runProjectTerminalCommand(command: String) {
+    private fun runProjectTerminalCommand(
+        command: String,
+        emulateHardLinks: Boolean = true,
+        onFinished: ((Int) -> Unit)? = null,
+    ) {
         val project = _state.value.activeProject ?: return
         if (_state.value.projectTerminalRunning || _state.value.androidBuildRunning) return
         val startingCwd = _state.value.projectTerminalCwd
@@ -851,7 +962,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
         viewModelScope.launch {
             val result = withContext(Dispatchers.IO) {
-                runCatching { runProjectTerminalProcess(project.id, command, startingCwd) }
+                runCatching { runProjectTerminalProcess(project.id, command, startingCwd, emulateHardLinks) }
                     .getOrElse { error ->
                         ProjectTerminalResult(
                             output = str(R.string.vm_terminal_error, error.message ?: error::class.java.simpleName),
@@ -884,6 +995,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             projectTerminalProcess = null
             projectTerminalProjectId = null
             projectTerminalStopRequested = false
+            onFinished?.invoke(result.exitCode)
         }
     }
 
@@ -1048,7 +1160,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             .also { cachedRecentExitSummary = it }
     }
 
-    private fun runProjectTerminalProcess(projectId: String, command: String, cwd: String): ProjectTerminalResult {
+    private fun runProjectTerminalProcess(
+        projectId: String,
+        command: String,
+        cwd: String,
+        emulateHardLinks: Boolean,
+    ): ProjectTerminalResult {
         if (!installer.isInstalled()) return ProjectTerminalResult(str(R.string.vm_linux_not_ready), 1, cwd)
         val installed = installer.installedRuntime()
         val project = _state.value.projects.firstOrNull { it.id == projectId }
@@ -1072,6 +1189,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             environment = emptyMap(),
             guestCommand = listOf("/usr/bin/bash", "-lc", script),
             guestWorkspacePath = guestWorkspacePath,
+            emulateHardLinks = emulateHardLinks,
         )
         projectTerminalProcess = process
         projectTerminalProjectId = projectId
@@ -2399,6 +2517,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun finishOnboarding(profile: ProviderProfile, secret: String) {
+        if (_state.value.agentKind == AgentKind.CLAUDE_CODE && profile.kind == ProviderKind.CUSTOM) {
+            preferences.saveClaudeCustomHeaders(vault, profile)
+        }
         vault.put(profile.kind.name, secret)
         val saved = profile.copy(
             hasSecret = secret.isNotBlank() || vault.contains(profile.kind.name),
@@ -2601,6 +2722,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             _state.update { it.copy(toastMessage = str(R.string.vm_stop_agent_before_switching)) }
             return
         }
+        if (kind == AgentKind.ANTIGRAVITY) attemptedAntigravityUpgrade = false
         val selectingInitialAgent = !preferences.runtimeSetupComplete
         preferences.agentKind = kind.stableId
         if (selectingInitialAgent) preferences.primaryAgentKind = kind.stableId
@@ -2621,7 +2743,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     /** Installs the other agent on demand (Settings) with live progress, then switches to it. */
     fun installAgent(kind: AgentKind) {
-        if (_state.value.agentInstalling != null) return
+        if (_state.value.agentInstalling != null || _state.value.agentUpdating != null) return
         if (_state.value.isRunning) {
             _state.update { it.copy(toastMessage = str(R.string.vm_stop_agent_before_switching)) }
             return
@@ -2707,11 +2829,19 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun updateAgent(kind: AgentKind) {
-        val update = _state.value.agentUpdates[kind] ?: return
-        if (_state.value.agentUpdating != null || _state.value.agentInstalling != null || _state.value.isRunning) return
+        val current = _state.value
+        val update = current.agentUpdates[kind] ?: return
+        if (current.agentUpdating != null || current.agentInstalling != null || current.isRunning) return
+        if (kind == AgentKind.ANTIGRAVITY) {
+            if (current.antigravityAuth.status !in ANTIGRAVITY_IDLE_AUTH_STATES ||
+                (current.agentKind == kind && current.apiPingStatus == ApiPingStatus.PINGING)
+            ) return
+            antigravityModelRefresh?.cancel()
+        }
         _state.update {
             it.copy(
                 agentUpdating = kind,
+                antigravityModelsLoading = if (kind == AgentKind.ANTIGRAVITY) false else it.antigravityModelsLoading,
                 agentUpdateMessage = str(R.string.vm_preparing_version, kind.localizedTitle(getApplication()), update.latestVersion),
                 agentUpdateProgress = 0f,
                 agentUpdateIndeterminate = false,
@@ -2764,11 +2894,19 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     agentUpdateBytesPerSecond = null,
                 )
             }
+            if (result.isSuccess && kind == AgentKind.ANTIGRAVITY) {
+                preferences.antigravityModelsRefreshedMillis = 0L
+                antigravityModelRefresh?.cancel()
+                _state.update { it.copy(antigravityModelsLoading = false) }
+                refreshAntigravityModels(quiet = true)
+            }
         }
     }
 
     fun startAntigravityLogin() {
-        if (_state.value.agentInstalling != null || _state.value.isRunning) return
+        if (_state.value.agentInstalling != null || _state.value.agentUpdating == AgentKind.ANTIGRAVITY ||
+            _state.value.isRunning
+        ) return
         lastOpenedAntigravityAuthUrl = null
         viewModelScope.launch { antigravityAuthController.beginLogin() }
     }
@@ -2798,7 +2936,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun setAntigravityEffort(effort: String) {
-        if (effort !in setOf("low", "medium", "high")) return
+        if (effort !in setOf("low", "medium", "high", "xhigh")) return
         val current = _state.value
         val matchingModel = antigravityModelWithEffort(current.antigravityModel, effort)
             ?.takeIf { candidate -> current.antigravityModels.isEmpty() || candidate in current.antigravityModels }
@@ -2828,10 +2966,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun refreshAntigravityModels() {
-        if (_state.value.antigravityModelsLoading || !installer.isAgentInstalled(AgentKind.ANTIGRAVITY)) return
+    fun refreshAntigravityModels(quiet: Boolean = false) {
+        val auth = _state.value.antigravityAuth
+        if (auth.status != AntigravityAuthStatus.SIGNED_IN || _state.value.antigravityModelsLoading ||
+            _state.value.agentUpdating == AgentKind.ANTIGRAVITY || !installer.isAgentInstalled(AgentKind.ANTIGRAVITY)
+        ) return
         _state.update { it.copy(antigravityModelsLoading = true) }
-        viewModelScope.launch(Dispatchers.IO) {
+        antigravityModelRefresh = viewModelScope.launch(Dispatchers.IO) {
             val result = runCatching {
                 val runtime = installer.installedRuntime()
                 val workspace = File(getApplication<Application>().filesDir, "workspaces/antigravity-models").apply { mkdirs() }
@@ -2844,18 +2985,31 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     guestWorkspacePath = "/workspace/antigravity-models",
                     emulateHardLinks = false,
                 )
-                while (process.isAlive) delay(50)
-                check(process.waitFor() == 0) { str(R.string.vm_antigravity_list_models_failed) }
+                try {
+                    val finished = kotlinx.coroutines.withTimeoutOrNull(ANTIGRAVITY_MODELS_TIMEOUT_MS) {
+                        while (process.isAlive) delay(50)
+                        true
+                    } ?: false
+                    check(finished) { str(R.string.vm_antigravity_list_models_failed) }
+                } finally {
+                    if (process.isAlive) process.destroyForcibly()
+                }
+                val exitCode = process.waitFor()
                 val output = (process as? NativeSpawnProcess)?.outputFile?.readTailText(MAX_PROCESS_OUTPUT_BYTES).orEmpty()
-                output.lineSequence()
-                    .map { sanitizeTerminalOutput(it).trim() }
-                    .mapNotNull { line -> line.split(Regex("\\s+"), limit = 2).firstOrNull() }
-                    .filter { it.matches(Regex("[a-z0-9][a-z0-9._-]+")) }
-                    .distinct()
-                    .toList()
+                if (com.jarves.mh.runtime.antigravitySignInCheck(output, exitCode) ==
+                    com.jarves.mh.runtime.AntigravitySignInCheck.SIGNED_OUT
+                ) {
+                    error(str(R.string.vm_antigravity_reconnect))
+                }
+                check(exitCode == 0) { str(R.string.vm_antigravity_list_models_failed) }
+                parseAntigravityModelList(output.lineSequence().map { sanitizeTerminalOutput(it) })
                     .also { check(it.isNotEmpty()) { str(R.string.vm_antigravity_no_models) } }
             }
             withContext(Dispatchers.Main) {
+                val currentAuth = _state.value.antigravityAuth
+                if (!preferences.antigravitySignedIn || currentAuth.status != AntigravityAuthStatus.SIGNED_IN ||
+                    currentAuth.accountEmail != auth.accountEmail
+                ) return@withContext
                 _state.update { current ->
                     result.fold(
                         onSuccess = { models ->
@@ -2869,6 +3023,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             val selectedEffort = antigravityEffortFromModel(selected) ?: current.antigravityEffort
                             preferences.antigravityModel = selected
                             preferences.antigravityEffort = selectedEffort
+                            preferences.antigravityModels = models
+                            preferences.antigravityModelsRefreshedMillis = System.currentTimeMillis()
                             current.copy(
                                 antigravityModelsLoading = false,
                                 antigravityModels = models,
@@ -2878,11 +3034,23 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         },
                         onFailure = { error -> current.copy(
                             antigravityModelsLoading = false,
-                            toastMessage = error.message ?: str(R.string.vm_antigravity_models_load_failed),
+                            toastMessage = if (quiet) current.toastMessage
+                            else error.message ?: str(R.string.vm_antigravity_models_load_failed),
                         ) },
                     )
                 }
             }
+        }
+    }
+
+
+
+    /** Refreshes the account's Antigravity models at most once a day in the background. */
+    private fun refreshAntigravityModelsIfStale() {
+        if (!preferences.antigravitySignedIn) return
+        val age = System.currentTimeMillis() - preferences.antigravityModelsRefreshedMillis
+        if (preferences.antigravityModels.isEmpty() || age > ANTIGRAVITY_MODELS_MAX_AGE_MS) {
+            refreshAntigravityModels(quiet = true)
         }
     }
 
@@ -3023,7 +3191,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     suspend fun discoverModels(profile: ProviderProfile, secret: String): ModelDiscoveryResult {
         val key = secret.ifBlank { vault.get(profile.kind.name).orEmpty() }
-        return providerApi.discoverModels(profile.baseUrl, key, providerProtocolForAgent(profile, _state.value.agentKind))
+        val headers = com.jarves.mh.model.parseCustomProviderHeaders(profile.customHeaders)
+            ?: return ModelDiscoveryResult.Failure(str(R.string.provider_custom_headers_invalid))
+        return providerApi.discoverModels(
+            profile.resolvedBaseUrl, key, providerProtocolForAgent(profile, _state.value.agentKind), headers,
+        )
     }
 
     suspend fun validateProvider(
@@ -3032,14 +3204,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         models: List<com.jarves.mh.network.DiscoveredModel>,
     ): ConnectionValidation {
         val key = secret.ifBlank { vault.get(profile.kind.name).orEmpty() }
+        val headers = com.jarves.mh.model.parseCustomProviderHeaders(profile.customHeaders)
+            ?: return ConnectionValidation.Failure(str(R.string.provider_custom_headers_invalid))
         return providerApi.validate(
-            profile.baseUrl,
+            profile.resolvedBaseUrl,
             profile.model,
             key,
             providerProtocolForAgent(profile, _state.value.agentKind),
             models,
             profile.openRouterProviderOrder,
             profile.openRouterAllowFallbacks,
+            headers,
         )
     }
 
@@ -3050,6 +3225,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private fun autoPingApi() {
         val profile = _state.value.provider
         if (_state.value.agentKind == AgentKind.CLAUDE_CODE && profile.kind == ProviderKind.CLAUDE) return
+        if (_state.value.agentKind == AgentKind.ANTIGRAVITY && installer.requiredAntigravityUpdate() != null) return
         pingApi()
     }
 
@@ -3067,19 +3243,20 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             testClaudeSubscription(profile)
             return
         }
-        if (profile.baseUrl.isBlank() || profile.model.isBlank()) return
+        if (profile.resolvedBaseUrl.isBlank() || profile.model.isBlank()) return
         if (_state.value.apiPingStatus == ApiPingStatus.PINGING) return
         _state.update { it.copy(apiPingStatus = ApiPingStatus.PINGING, apiPingMessage = str(R.string.vm_ping_sending)) }
         viewModelScope.launch {
             val key = vault.get(profile.kind.name).orEmpty()
             val result = providerApi.validate(
-                profile.baseUrl,
+                profile.resolvedBaseUrl,
                 profile.model,
                 key,
                 providerProtocolForAgent(profile, _state.value.agentKind),
                 emptyList(),
                 profile.openRouterProviderOrder,
                 profile.openRouterAllowFallbacks,
+                com.jarves.mh.model.parseCustomProviderHeaders(profile.customHeaders).orEmpty(),
             )
             when (result) {
                 is ConnectionValidation.Success -> _state.update {
@@ -3115,7 +3292,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     /** Sends a tiny hello to the agy CLI to prove it actually answers. Silent timeout inside. */
     fun testAntigravityConnection() {
-        if (_state.value.agentKind != AgentKind.ANTIGRAVITY) return
+        if (_state.value.agentKind != AgentKind.ANTIGRAVITY || _state.value.agentUpdating == AgentKind.ANTIGRAVITY) return
         if (_state.value.apiPingStatus == ApiPingStatus.PINGING) return
         if (_state.value.antigravityAuth.status != AntigravityAuthStatus.SIGNED_IN) {
             _state.update {
@@ -3194,6 +3371,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun openProject(project: Project) {
+        workspaceGitRefresh++
+        _state.update { it.copy(workspaceGitStatus = emptyMap(), workspaceGitDiff = null) }
         val current = _state.value
         if (current.activeProject?.id == project.id) {
             _state.update {
@@ -3284,6 +3463,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun closeProject() {
+        workspaceGitRefresh++
+        _state.update { it.copy(workspaceGitStatus = emptyMap(), workspaceGitDiff = null) }
         val active = _state.value.activeProject
         persistMessages()
         if (_state.value.isRunning || _state.value.projectTerminalRunning || _state.value.androidBuildRunning) {
@@ -4228,7 +4409,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun refreshProjectFiles() {
         val project = _state.value.activeProject ?: return
-        _state.update { it.copy(filesLoading = true) }
+        val request = ++workspaceGitRefresh
+        _state.update { it.copy(filesLoading = true, workspaceGitStatus = emptyMap()) }
         viewModelScope.launch {
             val (entries, suggestedRoot, androidProjectDetected) = withContext(Dispatchers.IO) {
                 Triple(
@@ -4237,6 +4419,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     findAndroidProjectRoot(projectWorkspaceRoot(project)) != null,
                 )
             }
+            val isGitRepo = withContext(Dispatchers.IO) {
+                runCatching { File(projectWorkspaceRoot(project), ".git").exists() }.getOrDefault(false)
+            }
             if (_state.value.activeProject?.id == project.id) {
                 _state.update {
                     it.copy(
@@ -4244,11 +4429,48 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         filesLoading = false,
                         suggestedProjectRoot = suggestedRoot,
                         androidProjectDetected = androidProjectDetected,
+                        activeProjectIsGitRepo = isGitRepo,
                     )
                 }
                 loadMissingFolderCounts(project, entries)
             }
+            if (isGitRepo && request == workspaceGitRefresh) {
+                val status = withContext(Dispatchers.IO) {
+                    runCatching { workspaceGit.status(projectWorkspaceRoot(project), projectGuestRoot(project)) }
+                        .getOrDefault(emptyMap())
+                }
+                if (request == workspaceGitRefresh && _state.value.activeProject?.id == project.id &&
+                    _state.value.activeProject?.rootPath == project.rootPath
+                ) {
+                    _state.update { it.copy(workspaceGitStatus = status) }
+                }
+            }
         }
+    }
+
+    fun reviewWorkspaceGitDiff(path: String) {
+        val project = _state.value.activeProject ?: return
+        val pending = WorkspaceGitDiff(path)
+        _state.update { it.copy(workspaceGitDiff = pending) }
+        viewModelScope.launch {
+            val diff = withContext(Dispatchers.IO) {
+                runCatching {
+                    checkNotNull(safeWorkspaceFile(project, path))
+                    val folder = projectWorkspaceRoot(project)
+                    val guest = projectGuestRoot(project)
+                    val status = workspaceGit.status(folder, guest)[path]
+                    if (status == null) pending.copy(loading = false)
+                    else workspaceGit.diff(folder, guest, path, status)
+                }.getOrElse { pending.copy(loading = false, failed = true) }
+            }
+            if (_state.value.activeProject?.id == project.id && _state.value.workspaceGitDiff === pending) {
+                _state.update { it.copy(workspaceGitDiff = diff) }
+            }
+        }
+    }
+
+    fun closeWorkspaceGitDiff() {
+        _state.update { it.copy(workspaceGitDiff = null) }
     }
 
     fun loadProjectDirectory(relativePath: String) {
@@ -4751,6 +4973,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    internal fun reaTarget(path: String): com.jarves.mh.network.ReaTarget? {
+        val project = _state.value.activeProject ?: return null
+        val file = safeWorkspaceFile(project, path) ?: return null
+        val app = getApplication<Application>()
+        val uri = FileProvider.getUriForFile(app, "${app.packageName}.files", file)
+        return com.jarves.mh.network.ReaTarget(uri, file.name)
+    }
+
     fun shareWorkspaceFile(path: String) {
         val project = _state.value.activeProject ?: return
         runCatching {
@@ -4919,10 +5149,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         return clean.ifBlank { "attachment-${UUID.randomUUID().toString().take(8)}" }
     }
 
-    fun sendPrompt(prompt: String) {
+    fun sendPrompt(prompt: String, selectedSkill: String?) {
         val project = state.value.activeProject ?: return
         if (_state.value.agentKind == AgentKind.CURSOR_CLI && !cursorKeySaved()) {
             _state.update { it.copy(cursorHasKey = false, toastMessage = str(R.string.md_reason_cursor_needs_key)) }
+            return
+        }
+        if (_state.value.agentKind == AgentKind.ANTIGRAVITY && _state.value.agentUpdating == AgentKind.ANTIGRAVITY) {
+            _state.update { it.copy(toastMessage = it.agentUpdateMessage) }
             return
         }
         if (_state.value.agentKind == AgentKind.ANTIGRAVITY &&
@@ -4937,19 +5171,19 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val attachments = state.value.pendingAttachments
         if (prompt.isBlank() && attachments.isEmpty()) return
         if (state.value.isRunning || state.value.androidBuildRunning) {
-            queueFollowUp(project, prompt, attachments)
+            queueFollowUp(project, prompt, attachments, selectedSkill)
             return
         }
         if (state.value.projectTerminalRunning) {
             _state.update { it.copy(toastMessage = str(R.string.an_wait_terminal_then_send)) }
             return
         }
-        startPrompt(project, prompt, attachments)
+        startPrompt(project, prompt, attachments, selectedSkill)
     }
 
-    private fun queueFollowUp(project: Project, prompt: String, attachments: List<ChatAttachment>) {
+    private fun queueFollowUp(project: Project, prompt: String, attachments: List<ChatAttachment>, selectedSkill: String?) {
         val requestText = prompt.trim().ifBlank { "Please review the attached files." }
-        pendingFollowUps.addLast(QueuedFollowUp(projectId = project.id, prompt = requestText, attachments = attachments))
+        pendingFollowUps.addLast(QueuedFollowUp(projectId = project.id, prompt = requestText, attachments = attachments, selectedSkill = selectedSkill))
         _state.update {
             it.copy(
                 pendingAttachments = emptyList(),
@@ -4989,7 +5223,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _state.update { it.copy(queuedFollowUps = pendingFollowUps.toList()) }
     }
 
-    private fun startPrompt(project: Project, prompt: String, attachments: List<ChatAttachment>) {
+    private fun startPrompt(project: Project, prompt: String, attachments: List<ChatAttachment>, selectedSkill: String?) {
         // requestText is sent to the agent, so it stays English; the chat title is user-facing.
         val requestText = prompt.trim().ifBlank { "Please review the attached files." }
         updateActiveChatTitle(prompt.trim().ifBlank { str(R.string.md_chat_title_attachments) })
@@ -5003,6 +5237,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 liveProcess = listOf(ActivityItem("Think", requestPlanningSummary(requestText, it.agentKind), false)),
                 liveThinking = true,
                 activeThinkingBlockId = null,
+                lastFinishedThinkingBlockId = null,
                 taskStartedAtMillis = startedAt,
                 taskFinishedAtMillis = null,
                 workSegmentStartedAtMillis = startedAt,
@@ -5029,6 +5264,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             prompt = runtimePrompt,
             history = history,
             provider = state.value.provider,
+            selectedSkill = selectedSkill,
         )
         viewModelScope.launch {
             activeRuntimeRequest?.let { request ->
@@ -5039,6 +5275,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     request.prompt,
                     request.history,
                     request.provider,
+                    request.selectedSkill,
                 )
             }
         }
@@ -5070,7 +5307,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             return
         }
         _state.update { it.copy(queuedFollowUps = pendingFollowUps.toList()) }
-        startPrompt(project, next.prompt, next.attachments)
+        startPrompt(project, next.prompt, next.attachments, next.selectedSkill)
     }
 
     fun undoLastChanges() {
@@ -5232,7 +5469,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 _state.value.isRunning &&
                 (_state.value.activeSessionId == null || _state.value.activeSessionId == event.sessionId)
         if (event is RuntimeEvent.SessionFailed && _state.value.agentKind == AgentKind.ANTIGRAVITY &&
-            (event.reason.contains("sign-in", true) || event.reason.contains("authentication", true))) {
+            event.reason == com.jarves.mh.runtime.ANTIGRAVITY_SIGN_IN_MESSAGE) {
+            // Only a confirmed sign-in failure clears the saved account; quota or model
+            // errors that merely mention authentication no longer sign the user out (#95).
             antigravityAuthController.invalidateSession(event.reason)
         }
         if (event is RuntimeEvent.SessionFailed && retryWithNextApiKey(event)) return
@@ -5303,6 +5542,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             detail = summary,
                             isComplete = event.isFinal,
                         )
+                    } else if (summary.isNotBlank() && event.blockId != current.lastFinishedThinkingBlockId) {
+                        // The block's opening frame was lost or throttled away. Show the
+                        // thinking anyway instead of dropping every update (#88).
+                        process.indices.forEach { index ->
+                            if (!process[index].isComplete) process[index] = process[index].copy(isComplete = true)
+                        }
+                        process += ActivityItem("Think", summary, event.isFinal)
+                    } else if (event.isFinal && existingIndex >= 0 && current.activeThinkingBlockId == event.blockId) {
+                        process[existingIndex] = process[existingIndex].copy(isComplete = true)
                     } else {
                         return@update current
                     }
@@ -5310,6 +5558,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         liveProcess = process,
                         liveThinking = !event.isFinal,
                         activeThinkingBlockId = if (event.isFinal) null else event.blockId,
+                        lastFinishedThinkingBlockId = if (event.isFinal) event.blockId else current.lastFinishedThinkingBlockId,
                         workSegmentStartedAtMillis = current.workSegmentStartedAtMillis ?: System.currentTimeMillis(),
                     )
                 }
@@ -5502,6 +5751,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 request.prompt,
                 request.history,
                 request.provider,
+                request.selectedSkill,
             )
         }
         return true
@@ -5673,6 +5923,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         const val LOGCAT_GRANT_COMMAND = "adb shell pm grant com.jarves.mh android.permission.READ_LOGS"
         private const val MAX_ATTACHMENTS_PER_MESSAGE = 5
         private const val MAX_PROCESS_OUTPUT_BYTES = 512 * 1024
+        private const val ANTIGRAVITY_MODELS_TIMEOUT_MS = 90_000L
+        private const val ANTIGRAVITY_MODELS_MAX_AGE_MS = 24 * 60 * 60_000L
         private const val MAX_ATTACHMENT_BYTES = 25L * 1024L * 1024L
         private const val MAX_UPLOAD_BYTES = 8L * 1024L * 1024L * 1024L
         private const val MAX_IMPORTED_PROJECT_BYTES = 8L * 1024L * 1024L * 1024L
@@ -5685,3 +5937,50 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         private const val TEST_OPENROUTER_MODEL = "stealth/ox-alpha"
     }
 }
+
+/**
+ * Pulls model ids out of `agy models` output. Tolerates bullets ("*", "-", "•", ">"), a header
+ * line, and "Display Name (model-id)" rows so new model families appear as agy lists them.
+ */
+internal fun parseAntigravityModelList(lines: Sequence<String>): List<String> {
+    val id = Regex("[a-z0-9][a-z0-9._-]*[a-z0-9]")
+    val inParentheses = Regex("\\(([a-z0-9][a-z0-9._-]*[a-z0-9])\\)")
+    return lines.mapNotNull { raw ->
+        val line = raw.trim().trimStart('*', '-', '•', '>', '·', ' ', '\t').trim()
+        if (line.isEmpty() || line.endsWith(":") || line.startsWith("error", ignoreCase = true)) return@mapNotNull null
+        inParentheses.find(line)?.groupValues?.get(1)?.takeIf { it.contains('-') }
+            ?: line.split(Regex("\\s+"), limit = 2).first().takeIf { token ->
+                id.matches(token) && token.contains('-')
+            }
+    }.distinct().toList()
+}
+
+/** Bash script for the Files tab's "Commit & push" action. [message] is quoted safely. */
+internal fun gitCommitAndPushScript(message: String, ghPath: String): String {
+    val quotedMessage = "'" + message.replace("'", "'\\''") + "'"
+    return """
+        set -u
+        gh=${'$'}{MH_GH:-$ghPath}
+        if ! git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+          echo "This project is not a Git repository."; exit 1
+        fi
+        login=""
+        if [ -x "${'$'}gh" ] && "${'$'}gh" auth status >/dev/null 2>&1; then
+          "${'$'}gh" auth setup-git >/dev/null 2>&1 || true
+          login=${'$'}("${'$'}gh" api user --jq .login 2>/dev/null || true)
+        fi
+        git config user.name >/dev/null 2>&1 || git config user.name "${'$'}{login:-Mobile Harness}"
+        git config user.email >/dev/null 2>&1 || git config user.email "${'$'}{login:-mobile-harness}@users.noreply.github.com"
+        git add -A || exit 1
+        if git diff --cached --quiet; then
+          echo "Nothing new to commit."
+        else
+          git commit -m $quotedMessage || exit 1
+        fi
+        if ! git remote get-url origin >/dev/null 2>&1; then
+          echo "No 'origin' remote is set. Add one with: git remote add origin <url>"; exit 1
+        fi
+        GIT_TERMINAL_PROMPT=0 git push -u origin HEAD
+    """.trimIndent() + "\n"
+}
+
